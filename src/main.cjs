@@ -44,6 +44,10 @@ let busy = false;
 let programUpdater = null;
 let updaterCheckStarted = false;
 let runtimeReleasePromise;
+const installerRequestIndex = process.argv.indexOf('--installer-create-wrapper');
+const installerExportRequest = installerRequestIndex >= 0 && process.platform === 'win32'
+  ? { sourcePath:process.argv[installerRequestIndex + 1], parentPath:process.argv[installerRequestIndex + 2] }
+  : null;
 const EXPORT_LOG = path.join(app.getPath('userData'), 'logs', 'export.log');
 
 async function logExport(message) {
@@ -517,16 +521,23 @@ async function copyTree(source, destination) {
   await walk(sourceReal, destination);
 }
 
-async function exportWrapper(targets) {
+async function exportWrapper(targets, parentOverride) {
   if (!courseMeta) throw new Error('Import a course before exporting a wrapper.');
   if (!app.isPackaged) throw new Error('Export is available in the installed maker app. Package the maker first, then import and export from that app.');
   const selected = [...new Set(Array.isArray(targets) ? targets : [])];
   if (!selected.length || selected.some(item => !['windows', 'macos'].includes(item))) throw new Error('Choose Windows, macOS, or both.');
   for (const target of selected) await ensureRuntime(target);
   if (selected.includes('windows')) await ensureReleaseAsset('windows-launcher.exe', 'Windows self-extracting launcher');
-  const output = await dialog.showOpenDialog(mainWindow, { title:'Choose the parent folder for your wrapper', properties:['openDirectory','createDirectory'] });
-  if (output.canceled || !output.filePaths[0]) return null;
-  const parent = output.filePaths[0];
+  let parent;
+  if (parentOverride !== undefined) {
+    if (typeof parentOverride !== 'string' || !path.isAbsolute(parentOverride)) throw new Error('The wrapper destination must be an absolute folder path.');
+    parent = path.resolve(parentOverride);
+    if (!(await fsp.stat(parent).catch(() => null))?.isDirectory()) throw new Error('The selected wrapper destination folder is unavailable.');
+  } else {
+    const output = await dialog.showOpenDialog(mainWindow, { title:'Choose the parent folder for your wrapper', properties:['openDirectory','createDirectory'] });
+    if (output.canceled || !output.filePaths[0]) return null;
+    parent = output.filePaths[0];
+  }
   const folderName = safeFolderName(courseMeta.name);
   let destination = path.join(parent, folderName);
   let suffix = 2;
@@ -606,6 +617,7 @@ async function showCourse() {
 function createMainWindow() {
   mainWindow = new BrowserWindow({ width: 1100, height: 760, minWidth: 720, minHeight: 600, backgroundColor:'#151721', title:'Stacked Learning | Course Wrapper', autoHideMenuBar:true, webPreferences:{ preload:path.join(__dirname,'preload.cjs'), contextIsolation:true, nodeIntegration:false, sandbox:true } });
   mainWindow.loadFile(path.join(__dirname,'index.html'));
+  if (installerExportRequest) mainWindow.webContents.once('did-finish-load', () => mainWindow.webContents.send('course:installer-export', installerExportRequest));
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
@@ -678,7 +690,18 @@ else app.on('second-instance', (_event, argv) => {
 });
 if (ownsAppLock) app.whenReady().then(async () => {
   await loadMetadata();
-  if (embeddedWrapper && courseMeta && !oobeRequested) await showCourse();
+  if (installerExportRequest) {
+    try {
+      if (!installerExportRequest.sourcePath || !installerExportRequest.parentPath || !path.isAbsolute(installerExportRequest.sourcePath) || !path.isAbsolute(installerExportRequest.parentPath)) {
+        throw new Error('The setup wizard did not provide a valid course build and output folder.');
+      }
+      await importCourse(installerExportRequest.sourcePath);
+      createMainWindow();
+    } catch (error) {
+      dialog.showErrorBox('Could not prepare the course wrapper', error.message || String(error));
+      app.quit();
+    }
+  } else if (embeddedWrapper && courseMeta && !oobeRequested) await showCourse();
   else createMainWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createMainWindow(); });
 });
@@ -714,8 +737,8 @@ ipcMain.handle('course:set-name', async (_event, name) => {
   return courseMeta;
 });
 ipcMain.handle('course:launch', showCourse);
-ipcMain.handle('course:export', async (_event, targets) => {
-  try { return { ok:true, wrapper:await exportWrapper(targets) }; }
+ipcMain.handle('course:export', async (_event, targets, parentOverride) => {
+  try { return { ok:true, wrapper:await exportWrapper(targets, parentOverride) }; }
   catch (error) { await logExport(`Export request failed: ${error?.stack || error}`); return { ok:false, error:error?.message || String(error) }; }
 });
 ipcMain.handle('course:open-folder', async (_event, dir) => {

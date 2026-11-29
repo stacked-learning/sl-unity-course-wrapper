@@ -11,6 +11,12 @@ Cross-platform Electron maker for exporting a Unity WebGL course into Windows, m
 - The generated app launches the embedded course immediately. Pass --oobe to reopen the import screen and replace that wrapper's course.
 - The maker always opens its import/export screen; only an exported course wrapper launches a course automatically. Development runs use separate app data so they cannot intercept the installed maker.
 
+## Experimental installer flow
+
+This branch changes the Windows NSIS installer to an assisted wizard. It asks for a WebGL build folder or ZIP and an output parent folder, then installs and opens the maker to build the Windows wrapper there. The generated wrapper remains a single self-extracting EXE. The course build is read locally and is not uploaded. The maker may download the versioned Windows shell from the public release the first time it builds; subsequent builds use the local cache.
+
+On macOS, the DMG contains the maker app. Open it, choose the Unity build, then select Windows, macOS, or both and export. The DMG is the delivery container; the maker app provides the course selection and output flow because Apple's standard PKG installer UI does not provide equivalent arbitrary build-file selection.
+
 The maker installer is lightweight and does not bundle either native shell. When you export, it downloads only the selected Windows and/or universal macOS shell from that version's public GitHub release, checks its SHA-256, and caches it locally for later builds. Both maker editions can create either target. The macOS runtime is universal for Intel and Apple Silicon. When a Windows maker creates a macOS target, it injects the course into the symlink-preserving app ZIP; extract that ZIP into the generated `macOS` folder on a Mac before launching it.
 
 ## Run from source
@@ -29,7 +35,7 @@ Open the replacement screen during development:
     npm run dist:win
     npm run dist:mac
 
-The GitHub Actions release workflow builds Windows and macOS installers and attaches the native runtime archives to each version-tag release. The maker packages contain only the UI and export tools; runtime archives download on demand. The public repository contains the app source and release downloads.
+The GitHub Actions release workflow builds Windows and macOS installers and attaches the native runtime archives to each version-tag release. The maker packages contain the UI and export tools; runtime archives download on demand. The public repository contains the app source and release downloads. This experimental branch uses an assisted NSIS wizard on Windows and the existing DMG-based maker flow on macOS.
 
 After each release build, keep a local copy of the Windows installer under `dist/releases/<version>/`. Keep the version in the folder name and retain the original release filename so it is easy to locate and reuse without rebuilding.
 
