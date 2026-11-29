@@ -44,9 +44,19 @@ let busy = false;
 let programUpdater = null;
 let updaterCheckStarted = false;
 let runtimeReleasePromise;
+function commandLineValue(flag) {
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : null;
+}
+
 const installerRequestIndex = process.argv.indexOf('--installer-create-wrapper');
 const installerExportRequest = installerRequestIndex >= 0 && process.platform === 'win32'
-  ? { sourcePath:process.argv[installerRequestIndex + 1], parentPath:process.argv[installerRequestIndex + 2] }
+  ? {
+      sourcePath:process.argv[installerRequestIndex + 1],
+      parentPath:process.argv[installerRequestIndex + 2],
+      progressPath:commandLineValue('--installer-progress'),
+      resultPath:commandLineValue('--installer-result')
+    }
   : null;
 const EXPORT_LOG = path.join(app.getPath('userData'), 'logs', 'export.log');
 
@@ -56,8 +66,21 @@ async function logExport(message) {
   await fsp.appendFile(EXPORT_LOG, line, 'utf8').catch(() => {});
 }
 
+function writeInstallerProgress(message) {
+  if (!installerExportRequest?.progressPath) return;
+  const safe = String(message || '').replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7e]/g, ' ').slice(0, 240);
+  try { fs.writeFileSync(installerExportRequest.progressPath, `${safe}\r\n`, 'ascii'); } catch {}
+}
+
+function writeInstallerResult(message) {
+  if (!installerExportRequest?.resultPath) return;
+  const safe = String(message || '').replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7e]/g, ' ').slice(0, 1000);
+  try { fs.writeFileSync(installerExportRequest.resultPath, `${safe}\r\n`, 'ascii'); } catch {}
+}
+
 function sendExportProgress(message) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('course:export-progress', message);
+  writeInstallerProgress(message);
 }
 
 function mimeFor(file) {
@@ -675,7 +698,10 @@ async function startUpdateCheck() {
 }
 
 const ownsAppLock = app.requestSingleInstanceLock();
-if (!ownsAppLock) app.quit();
+if (!ownsAppLock) {
+  if (installerExportRequest) writeInstallerResult('error:Close the wrapper maker if it is already open, then run setup again.');
+  app.quit();
+}
 else app.on('second-instance', (_event, argv) => {
   if (argv.includes('--oobe')) {
     oobeRequested = true;
@@ -692,14 +718,23 @@ if (ownsAppLock) app.whenReady().then(async () => {
   await loadMetadata();
   if (installerExportRequest) {
     try {
-      if (!installerExportRequest.sourcePath || !installerExportRequest.parentPath || !path.isAbsolute(installerExportRequest.sourcePath) || !path.isAbsolute(installerExportRequest.parentPath)) {
-        throw new Error('The setup wizard did not provide a valid course build and output folder.');
+      if (!installerExportRequest.sourcePath || !installerExportRequest.parentPath || !installerExportRequest.progressPath || !installerExportRequest.resultPath ||
+          ![installerExportRequest.sourcePath, installerExportRequest.parentPath, installerExportRequest.progressPath, installerExportRequest.resultPath].every(path.isAbsolute)) {
+        throw new Error('The setup wizard did not provide valid build, output, and progress paths.');
       }
+      writeInstallerProgress('Starting course import...');
       await importCourse(installerExportRequest.sourcePath);
-      createMainWindow();
+      writeInstallerProgress('Preparing the Windows wrapper...');
+      const result = await exportWrapper(['windows'], installerExportRequest.parentPath);
+      if (!result?.path) throw new Error('The wrapper export did not complete.');
+      writeInstallerResult('success');
+      writeInstallerProgress('Wrapper created successfully. Opening its folder...');
+      await shell.openPath(result.path);
+      app.exit(0);
     } catch (error) {
-      dialog.showErrorBox('Could not prepare the course wrapper', error.message || String(error));
-      app.quit();
+      writeInstallerResult(`error:${error.message || String(error)}`);
+      writeInstallerProgress('Wrapper creation failed. See the final installer page for details.');
+      app.exit(1);
     }
   } else if (embeddedWrapper && courseMeta && !oobeRequested) await showCourse();
   else createMainWindow();

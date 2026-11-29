@@ -11,6 +11,15 @@ Var SLZipButton
 Var SLParentButton
 Var SLDialog
 Var SLBuildIsZip
+Var SLProgressPath
+Var SLResultPath
+Var SLProgressBar
+Var SLProgressLabel
+Var SLExportResult
+Var SLExportComplete
+
+!include "WinMessages.nsh"
+!define PBS_MARQUEE 0x08
 
 !macro customWelcomePage
   !insertmacro MUI_PAGE_WELCOME
@@ -20,9 +29,24 @@ Var SLBuildIsZip
 !macro customInstall
   ${ifNot} ${isUpdated}
     ${if} $SLBuildPath != ""
-      Exec '"$INSTDIR\SL Course Wrapper.exe" --installer-create-wrapper "$SLBuildPath" "$SLWrapperParent"'
+      StrCpy $SLProgressPath "$PLUGINSDIR\wrapper-progress.txt"
+      StrCpy $SLResultPath "$PLUGINSDIR\wrapper-result.txt"
+      Delete "$SLProgressPath"
+      Delete "$SLResultPath"
+      DetailPrint "Preparing the selected course wrapper..."
+      Exec '"$INSTDIR\SL Course Wrapper.exe" --installer-create-wrapper "$SLBuildPath" "$SLWrapperParent" --installer-progress "$SLProgressPath" --installer-result "$SLResultPath"'
+      IfErrors 0 +4
+        FileOpen $0 "$SLResultPath" w
+        FileWrite $0 "error:Could not start the background wrapper builder.$\r$\n"
+        FileClose $0
+        ClearErrors
     ${endIf}
   ${endIf}
+!macroend
+
+!macro customFinishPage
+  Page custom SLWrapperProgressPage SLWrapperProgressLeave
+  !insertmacro MUI_PAGE_FINISH
 !macroend
 
 Function SLSelectCoursePage
@@ -120,5 +144,57 @@ Function SLSelectCourseLeave
   outputPathInvalid:
     MessageBox MB_ICONEXCLAMATION|MB_OK "The selected output folder cannot be created."
     Abort
+FunctionEnd
+
+Function SLWrapperProgressPage
+  StrCpy $SLExportComplete "0"
+  StrCpy $SLExportResult ""
+  nsDialogs::Create 1018
+  Pop $SLDialog
+  ${If} $SLDialog == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 20u "Creating the course wrapper. Keep this installer open while the files are prepared."
+  Pop $0
+  ${NSD_CreateLabel} 0 30u 100% 14u "Starting the wrapper builder..."
+  Pop $SLProgressLabel
+  ${NSD_CreateProgressBar} 0 50u 100% 12u ""
+  Pop $SLProgressBar
+  ${NSD_AddStyle} $SLProgressBar ${PBS_MARQUEE}
+  SendMessage $SLProgressBar ${PBM_SETMARQUEE} 1 40
+  ${NSD_CreateTimer} SLWrapperProgressTimer 500
+  nsDialogs::Show
+FunctionEnd
+
+Function SLWrapperProgressTimer
+  IfFileExists "$SLProgressPath" 0 checkWrapperResult
+    ClearErrors
+    FileOpen $R0 "$SLProgressPath" r
+    IfErrors checkWrapperResult
+      FileRead $R0 $R1
+      FileClose $R0
+      ${NSD_SetText} $SLProgressLabel $R1
+  checkWrapperResult:
+  IfFileExists "$SLResultPath" 0 timerDone
+    ClearErrors
+    FileOpen $R0 "$SLResultPath" r
+    IfErrors timerDone
+      FileRead $R0 $SLExportResult
+      FileClose $R0
+      StrCpy $SLExportComplete "1"
+      SendMessage $SLProgressBar ${PBM_SETMARQUEE} 0 0
+      ${NSD_KillTimer} SLWrapperProgressTimer
+      ${If} $SLExportResult == "success"
+        ${NSD_SetText} $SLProgressLabel "Wrapper created. Its folder has been opened."
+      ${Else}
+        ${NSD_SetText} $SLProgressLabel $SLExportResult
+      ${EndIf}
+  timerDone:
+FunctionEnd
+
+Function SLWrapperProgressLeave
+  ${If} $SLExportComplete != "1"
+    Abort
+  ${EndIf}
 FunctionEnd
 !endif
