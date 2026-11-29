@@ -205,6 +205,14 @@ function safeFolderName(name) {
   return (safe || 'SL-Course-Wrapper').slice(0, 100);
 }
 
+function wrapperFolderName(courseName, date = new Date()) {
+  const courseSlug = safeFolderName(courseName).replace(/\s+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'Course';
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `Wrapper_${courseSlug}_${year}-${month}-${day}`;
+}
+
 async function getRuntimeRelease() {
   if (!runtimeReleasePromise) runtimeReleasePromise = (async () => {
     const tag = `v${app.getVersion()}`;
@@ -278,6 +286,12 @@ async function ensureReleaseAsset(assetName, label) {
 
 async function ensureRuntime(target) {
   return ensureReleaseAsset(target === 'windows' ? 'windows.zip' : 'macos-universal.zip', `${target === 'windows' ? 'Windows' : 'macOS'} runtime`);
+}
+
+async function ensureWindowsLauncher() {
+  const bundledLauncher = path.join(process.resourcesPath, 'windows-launcher.exe');
+  if (fs.existsSync(bundledLauncher)) return bundledLauncher;
+  return ensureReleaseAsset('windows-launcher.exe', 'Windows self-extracting launcher');
 }
 
 async function hashFile(file) {
@@ -550,7 +564,7 @@ async function exportWrapper(targets, parentOverride) {
   const selected = [...new Set(Array.isArray(targets) ? targets : [])];
   if (!selected.length || selected.some(item => !['windows', 'macos'].includes(item))) throw new Error('Choose Windows, macOS, or both.');
   for (const target of selected) await ensureRuntime(target);
-  if (selected.includes('windows')) await ensureReleaseAsset('windows-launcher.exe', 'Windows self-extracting launcher');
+  const windowsLauncher = selected.includes('windows') ? await ensureWindowsLauncher() : null;
   let parent;
   if (parentOverride !== undefined) {
     if (typeof parentOverride !== 'string' || !path.isAbsolute(parentOverride)) throw new Error('The wrapper destination must be an absolute folder path.');
@@ -561,10 +575,10 @@ async function exportWrapper(targets, parentOverride) {
     if (output.canceled || !output.filePaths[0]) return null;
     parent = output.filePaths[0];
   }
-  const folderName = safeFolderName(courseMeta.name);
+  const folderName = wrapperFolderName(courseMeta.name);
   let destination = path.join(parent, folderName);
   let suffix = 2;
-  while (fs.existsSync(destination)) destination = path.join(parent, `${folderName} (${suffix++})`);
+  while (fs.existsSync(destination)) destination = path.join(parent, `${folderName}_${suffix++}`);
   await fsp.mkdir(destination, { recursive:true });
   let stage = 'copying the WebGL build';
   try {
@@ -585,8 +599,7 @@ async function exportWrapper(targets, parentOverride) {
           await injectCourseIntoArchive(runtime, payload, APP_DIR, wrapperMeta, {
             expectedEntry:'SL Course Wrapper.exe', resourceRoot:'resources', label:'Windows app'
           });
-          const launcher = path.join(app.getPath('userData'), 'runtime-cache', `v${app.getVersion()}`, 'windows-launcher.exe');
-          await packSelfExtractingExe(launcher, payload, path.join(targetDir, 'SL Course Wrapper.exe'));
+          await packSelfExtractingExe(windowsLauncher, payload, path.join(targetDir, `${folderName}.exe`));
         } finally { await fsp.rm(payload, { force:true }).catch(() => {}); }
       } else if (process.platform === 'win32') {
         await injectCourseIntoArchive(runtime, path.join(targetDir, 'SL Course Wrapper.app.zip'), APP_DIR, wrapperMeta, {
@@ -601,7 +614,7 @@ async function exportWrapper(targets, parentOverride) {
         await fsp.writeFile(path.join(resourcesDir, 'course.json'), JSON.stringify(wrapperMeta, null, 2), 'utf8');
       }
       const expectedShell = target === 'windows'
-        ? path.join(targetDir, 'SL Course Wrapper.exe')
+        ? path.join(targetDir, `${folderName}.exe`)
         : process.platform === 'win32'
           ? path.join(targetDir, 'SL Course Wrapper.app.zip')
           : path.join(targetDir, 'SL Course Wrapper.app', 'Contents', 'Info.plist');
@@ -610,7 +623,7 @@ async function exportWrapper(targets, parentOverride) {
     stage = 'finishing the wrapper';
     sendExportProgress('Finishing wrapper…');
     const directions = selected.map(target => target === 'windows'
-      ? 'Windows: open Windows and run SL Course Wrapper.exe. It extracts the embedded app and course into your temporary files and launches the course.'
+      ? `Windows: run ${folderName}.exe. It extracts the embedded app and course into your temporary files and launches the course.`
       : process.platform === 'win32'
         ? 'macOS: extract SL Course Wrapper.app.zip into the macOS folder, then open SL Course Wrapper.app. The course is embedded in the app.'
         : 'macOS: open the macOS folder and run SL Course Wrapper.app. The course is embedded in the app.');

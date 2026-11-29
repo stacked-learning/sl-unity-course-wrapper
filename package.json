@@ -10,7 +10,9 @@
     "start:oobe": "electron . --oobe",
     "dist": "electron-builder --publish never",
     "dist:win": "electron-builder --win nsis zip --x64 --publish never",
-    "dist:mac": "electron-builder --mac dmg zip --universal --publish never"
+    "predist:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-launcher.ps1",
+    "dist:mac": "electron-builder --mac dmg zip --universal --publish never",
+    "predist:mac": "node scripts/ensure-windows-launcher.mjs"
   },
   "dependencies": {
     "electron-updater": "^6.8.11",
@@ -29,6 +31,12 @@
     "files": [
       "src/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/templates/windows-launcher.exe",
+        "to": "windows-launcher.exe"
+      }
     ],
     "directories": {
       "output": "dist"
