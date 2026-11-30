@@ -44,6 +44,20 @@ let busy = false;
 let programUpdater = null;
 let updaterCheckStarted = false;
 let runtimeReleasePromise;
+function commandLineValue(flag) {
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : null;
+}
+
+const installerRequestIndex = process.argv.indexOf('--installer-create-wrapper');
+const installerExportRequest = installerRequestIndex >= 0 && process.platform === 'win32'
+  ? {
+      sourcePath:process.argv[installerRequestIndex + 1],
+      parentPath:process.argv[installerRequestIndex + 2],
+      progressPath:commandLineValue('--installer-progress'),
+      resultPath:commandLineValue('--installer-result')
+    }
+  : null;
 const EXPORT_LOG = path.join(app.getPath('userData'), 'logs', 'export.log');
 
 async function logExport(message) {
@@ -52,8 +66,21 @@ async function logExport(message) {
   await fsp.appendFile(EXPORT_LOG, line, 'utf8').catch(() => {});
 }
 
+function writeInstallerProgress(message) {
+  if (!installerExportRequest?.progressPath) return;
+  const safe = String(message || '').replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7e]/g, ' ').slice(0, 240);
+  try { fs.writeFileSync(installerExportRequest.progressPath, `${safe}\r\n`, 'ascii'); } catch {}
+}
+
+function writeInstallerResult(message) {
+  if (!installerExportRequest?.resultPath) return;
+  const safe = String(message || '').replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7e]/g, ' ').slice(0, 1000);
+  try { fs.writeFileSync(installerExportRequest.resultPath, `${safe}\r\n`, 'ascii'); } catch {}
+}
+
 function sendExportProgress(message) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('course:export-progress', message);
+  writeInstallerProgress(message);
 }
 
 function mimeFor(file) {
@@ -178,6 +205,14 @@ function safeFolderName(name) {
   return (safe || 'SL-Course-Wrapper').slice(0, 100);
 }
 
+function wrapperFolderName(courseName, date = new Date()) {
+  const courseSlug = safeFolderName(courseName).replace(/\s+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'Course';
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `Wrapper_${courseSlug}_${year}-${month}-${day}`;
+}
+
 async function getRuntimeRelease() {
   if (!runtimeReleasePromise) runtimeReleasePromise = (async () => {
     const tag = `v${app.getVersion()}`;
@@ -251,6 +286,12 @@ async function ensureReleaseAsset(assetName, label) {
 
 async function ensureRuntime(target) {
   return ensureReleaseAsset(target === 'windows' ? 'windows.zip' : 'macos-universal.zip', `${target === 'windows' ? 'Windows' : 'macOS'} runtime`);
+}
+
+async function ensureWindowsLauncher() {
+  const bundledLauncher = path.join(process.resourcesPath, 'windows-launcher.exe');
+  if (fs.existsSync(bundledLauncher)) return bundledLauncher;
+  return ensureReleaseAsset('windows-launcher.exe', 'Windows self-extracting launcher');
 }
 
 async function hashFile(file) {
@@ -380,7 +421,7 @@ async function addCourseTreeToZip(zip, sourceRoot, archiveRoot, progress, label 
 }
 
 async function injectCourseIntoArchive(shellArchive, outputArchive, courseRoot, metadata, options) {
-  const { expectedEntry, resourceRoot, label } = options;
+  const { expectedEntry, resourceRoot, label, macAppName } = options;
   const yauzl = require('yauzl');
   const yazl = require('yazl');
   const summary = await new Promise((resolve, reject) => {
@@ -423,12 +464,16 @@ async function injectCourseIntoArchive(shellArchive, outputArchive, courseRoot, 
         sourceZip = opened;
         sourceZip.once('error', fail);
         sourceZip.on('entry', entry => {
-          const name = entry.fileName.replace(/\\/g, '/');
+          const originalName = entry.fileName.replace(/\\/g, '/');
+          const oldAppPrefix = 'SL Course Wrapper.app';
+          const name = macAppName && (originalName === oldAppPrefix || originalName.startsWith(`${oldAppPrefix}/`))
+            ? `${macAppName}.app${originalName.slice(oldAppPrefix.length)}`
+            : originalName;
           const mode = (entry.externalFileAttributes >>> 16) & 0xffff;
           const type = mode & 0o170000;
           const isDirectory = name.endsWith('/') || type === 0o040000;
           const entryMode = mode || (isDirectory ? 0o40755 : 0o100644);
-          if (name === expectedEntry) appInfoFound = true;
+          if (originalName === expectedEntry) appInfoFound = true;
           count++;
           if (isDirectory) {
             try { zip.addEmptyDirectory(name, { mtime:zipDate(entry), mode:entryMode }); sourceZip.readEntry(); }
@@ -437,6 +482,33 @@ async function injectCourseIntoArchive(shellArchive, outputArchive, courseRoot, 
           }
           sourceZip.openReadStream(entry, (streamError, input) => {
             if (streamError) return fail(streamError);
+            if (macAppName && originalName === expectedEntry) {
+              const chunks = [];
+              input.on('data', chunk => chunks.push(chunk));
+              input.once('error', fail);
+              input.once('end', () => {
+                try {
+                  const plist = Buffer.concat(chunks).toString('utf8');
+                  if (!plist.includes('<plist')) throw new Error('The macOS app Info.plist is not XML.');
+                  const escaped = macAppName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                  let updated = plist;
+                  for (const key of ['CFBundleName', 'CFBundleDisplayName']) {
+                    const expression = new RegExp(`(<key>${key}</key>\\s*<string>)[\\s\\S]*?(</string>)`);
+                    if (expression.test(updated)) {
+                      updated = updated.replace(expression, (_match, prefix, suffix) => `${prefix}${escaped}${suffix}`);
+                    } else if (key === 'CFBundleDisplayName') {
+                      const bundleNameExpression = /(<key>CFBundleName<\/key>\s*<string>[^<]*<\/string>)/;
+                      if (bundleNameExpression.test(updated)) updated = updated.replace(bundleNameExpression, (_match, bundleName) => `${bundleName}\n\t<key>CFBundleDisplayName</key>\n\t<string>${escaped}</string>`);
+                    }
+                  }
+                  const buffer = Buffer.from(updated, 'utf8');
+                  progress.bytes += buffer.length;
+                  zip.addBuffer(buffer, name, { mtime:zipDate(entry), mode:entryMode, compressionLevel:1 });
+                  sourceZip.readEntry();
+                } catch (cause) { fail(cause); }
+              });
+              return;
+            }
             const meter = new Transform({ transform(chunk, _encoding, next) {
               progress.bytes += chunk.length;
               const percent = progress.total ? Math.floor(progress.bytes * 100 / progress.total) : 100;
@@ -517,20 +589,27 @@ async function copyTree(source, destination) {
   await walk(sourceReal, destination);
 }
 
-async function exportWrapper(targets) {
+async function exportWrapper(targets, parentOverride) {
   if (!courseMeta) throw new Error('Import a course before exporting a wrapper.');
   if (!app.isPackaged) throw new Error('Export is available in the installed maker app. Package the maker first, then import and export from that app.');
   const selected = [...new Set(Array.isArray(targets) ? targets : [])];
   if (!selected.length || selected.some(item => !['windows', 'macos'].includes(item))) throw new Error('Choose Windows, macOS, or both.');
   for (const target of selected) await ensureRuntime(target);
-  if (selected.includes('windows')) await ensureReleaseAsset('windows-launcher.exe', 'Windows self-extracting launcher');
-  const output = await dialog.showOpenDialog(mainWindow, { title:'Choose the parent folder for your wrapper', properties:['openDirectory','createDirectory'] });
-  if (output.canceled || !output.filePaths[0]) return null;
-  const parent = output.filePaths[0];
-  const folderName = safeFolderName(courseMeta.name);
+  const windowsLauncher = selected.includes('windows') ? await ensureWindowsLauncher() : null;
+  let parent;
+  if (parentOverride !== undefined) {
+    if (typeof parentOverride !== 'string' || !path.isAbsolute(parentOverride)) throw new Error('The wrapper destination must be an absolute folder path.');
+    parent = path.resolve(parentOverride);
+    if (!(await fsp.stat(parent).catch(() => null))?.isDirectory()) throw new Error('The selected wrapper destination folder is unavailable.');
+  } else {
+    const output = await dialog.showOpenDialog(mainWindow, { title:'Choose the parent folder for your wrapper', properties:['openDirectory','createDirectory'] });
+    if (output.canceled || !output.filePaths[0]) return null;
+    parent = output.filePaths[0];
+  }
+  const folderName = wrapperFolderName(courseMeta.name);
   let destination = path.join(parent, folderName);
   let suffix = 2;
-  while (fs.existsSync(destination)) destination = path.join(parent, `${folderName} (${suffix++})`);
+  while (fs.existsSync(destination)) destination = path.join(parent, `${folderName}_${suffix++}`);
   await fsp.mkdir(destination, { recursive:true });
   let stage = 'copying the WebGL build';
   try {
@@ -551,35 +630,51 @@ async function exportWrapper(targets) {
           await injectCourseIntoArchive(runtime, payload, APP_DIR, wrapperMeta, {
             expectedEntry:'SL Course Wrapper.exe', resourceRoot:'resources', label:'Windows app'
           });
-          const launcher = path.join(app.getPath('userData'), 'runtime-cache', `v${app.getVersion()}`, 'windows-launcher.exe');
-          await packSelfExtractingExe(launcher, payload, path.join(targetDir, 'SL Course Wrapper.exe'));
+          await packSelfExtractingExe(windowsLauncher, payload, path.join(targetDir, `${folderName}.exe`));
         } finally { await fsp.rm(payload, { force:true }).catch(() => {}); }
       } else if (process.platform === 'win32') {
-        await injectCourseIntoArchive(runtime, path.join(targetDir, 'SL Course Wrapper.app.zip'), APP_DIR, wrapperMeta, {
+        await injectCourseIntoArchive(runtime, path.join(targetDir, `${folderName}.app.zip`), APP_DIR, wrapperMeta, {
           expectedEntry:'SL Course Wrapper.app/Contents/Info.plist',
-          resourceRoot:'SL Course Wrapper.app/Contents/Resources', label:'Mac app'
+          resourceRoot:`${folderName}.app/Contents/Resources`, label:'Mac app', macAppName:folderName
         });
       } else {
         await extractRuntime(runtime, targetDir, 'macOS');
-        const resourcesDir = path.join(targetDir, 'SL Course Wrapper.app', 'Contents', 'Resources');
+        const genericApp = path.join(targetDir, 'SL Course Wrapper.app');
+        const namedApp = path.join(targetDir, `${folderName}.app`);
+        await fsp.rename(genericApp, namedApp);
+        const plistPath = path.join(namedApp, 'Contents', 'Info.plist');
+        const plist = (await fsp.readFile(plistPath, 'utf8'));
+        if (!plist.includes('<plist')) throw new Error('The macOS app Info.plist is not XML.');
+        const escaped = folderName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        let updatedPlist = plist;
+        for (const key of ['CFBundleName', 'CFBundleDisplayName']) {
+          const expression = new RegExp(`(<key>${key}</key>\\s*<string>)[\\s\\S]*?(</string>)`);
+          if (expression.test(updatedPlist)) updatedPlist = updatedPlist.replace(expression, (_match, prefix, suffix) => `${prefix}${escaped}${suffix}`);
+          else if (key === 'CFBundleDisplayName') {
+            const bundleNameExpression = /(<key>CFBundleName<\/key>\s*<string>[^<]*<\/string>)/;
+            if (bundleNameExpression.test(updatedPlist)) updatedPlist = updatedPlist.replace(bundleNameExpression, (_match, bundleName) => `${bundleName}\n\t<key>CFBundleDisplayName</key>\n\t<string>${escaped}</string>`);
+          }
+        }
+        await fsp.writeFile(plistPath, updatedPlist, 'utf8');
+        const resourcesDir = path.join(namedApp, 'Contents', 'Resources');
         sendExportProgress('Embedding WebGL build inside the Mac app…');
         await copyTree(APP_DIR, path.join(resourcesDir, 'course'));
         await fsp.writeFile(path.join(resourcesDir, 'course.json'), JSON.stringify(wrapperMeta, null, 2), 'utf8');
       }
       const expectedShell = target === 'windows'
-        ? path.join(targetDir, 'SL Course Wrapper.exe')
+        ? path.join(targetDir, `${folderName}.exe`)
         : process.platform === 'win32'
-          ? path.join(targetDir, 'SL Course Wrapper.app.zip')
-          : path.join(targetDir, 'SL Course Wrapper.app', 'Contents', 'Info.plist');
+          ? path.join(targetDir, `${folderName}.app.zip`)
+          : path.join(targetDir, `${folderName}.app`, 'Contents', 'Info.plist');
       if (!fs.existsSync(expectedShell)) throw new Error(`The ${target === 'windows' ? 'Windows' : 'macOS'} runtime archive did not contain the expected app files.`);
     }
     stage = 'finishing the wrapper';
     sendExportProgress('Finishing wrapper…');
     const directions = selected.map(target => target === 'windows'
-      ? 'Windows: open Windows and run SL Course Wrapper.exe. It extracts the embedded app and course into your temporary files and launches the course.'
+      ? `Windows: run ${folderName}.exe. It extracts the embedded app and course into your temporary files and launches the course.`
       : process.platform === 'win32'
-        ? 'macOS: extract SL Course Wrapper.app.zip into the macOS folder, then open SL Course Wrapper.app. The course is embedded in the app.'
-        : 'macOS: open the macOS folder and run SL Course Wrapper.app. The course is embedded in the app.');
+        ? `macOS: extract ${folderName}.app.zip into the macOS folder, then open ${folderName}.app. The course is embedded in the app.`
+        : `macOS: open the macOS folder and run ${folderName}.app. The course is embedded in the app.`);
     const readme = [courseMeta.name, '', 'Launch the app in the folder for your operating system:', ...directions, '', selected.includes('windows') ? 'Both platform apps contain the WebGL course. The Windows executable reuses its extracted temporary copy on later launches.' : 'The WebGL course is embedded inside the macOS app bundle.', 'Pass --oobe to the app to replace the build.'];
     if (selected.includes('macos')) await fsp.writeFile(path.join(destination, 'READ-ME-FIRST.txt'), readme.join('\n'), 'utf8');
     await logExport(`Export completed: ${destination}`);
@@ -606,6 +701,7 @@ async function showCourse() {
 function createMainWindow() {
   mainWindow = new BrowserWindow({ width: 1100, height: 760, minWidth: 720, minHeight: 600, backgroundColor:'#151721', title:'Stacked Learning | Course Wrapper', autoHideMenuBar:true, webPreferences:{ preload:path.join(__dirname,'preload.cjs'), contextIsolation:true, nodeIntegration:false, sandbox:true } });
   mainWindow.loadFile(path.join(__dirname,'index.html'));
+  if (installerExportRequest) mainWindow.webContents.once('did-finish-load', () => mainWindow.webContents.send('course:installer-export', installerExportRequest));
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
@@ -663,7 +759,10 @@ async function startUpdateCheck() {
 }
 
 const ownsAppLock = app.requestSingleInstanceLock();
-if (!ownsAppLock) app.quit();
+if (!ownsAppLock) {
+  if (installerExportRequest) writeInstallerResult('error:Close the wrapper maker if it is already open, then run setup again.');
+  app.quit();
+}
 else app.on('second-instance', (_event, argv) => {
   if (argv.includes('--oobe')) {
     oobeRequested = true;
@@ -678,7 +777,27 @@ else app.on('second-instance', (_event, argv) => {
 });
 if (ownsAppLock) app.whenReady().then(async () => {
   await loadMetadata();
-  if (embeddedWrapper && courseMeta && !oobeRequested) await showCourse();
+  if (installerExportRequest) {
+    try {
+      if (!installerExportRequest.sourcePath || !installerExportRequest.parentPath || !installerExportRequest.progressPath || !installerExportRequest.resultPath ||
+          ![installerExportRequest.sourcePath, installerExportRequest.parentPath, installerExportRequest.progressPath, installerExportRequest.resultPath].every(path.isAbsolute)) {
+        throw new Error('The setup wizard did not provide valid build, output, and progress paths.');
+      }
+      writeInstallerProgress('Starting course import...');
+      await importCourse(installerExportRequest.sourcePath);
+      writeInstallerProgress('Preparing the Windows wrapper...');
+      const result = await exportWrapper(['windows'], installerExportRequest.parentPath);
+      if (!result?.path) throw new Error('The wrapper export did not complete.');
+      writeInstallerResult('success');
+      writeInstallerProgress('Wrapper created successfully. Opening its folder...');
+      await shell.openPath(result.path);
+      app.exit(0);
+    } catch (error) {
+      writeInstallerResult(`error:${error.message || String(error)}`);
+      writeInstallerProgress('Wrapper creation failed. See the final installer page for details.');
+      app.exit(1);
+    }
+  } else if (embeddedWrapper && courseMeta && !oobeRequested) await showCourse();
   else createMainWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createMainWindow(); });
 });
@@ -714,8 +833,8 @@ ipcMain.handle('course:set-name', async (_event, name) => {
   return courseMeta;
 });
 ipcMain.handle('course:launch', showCourse);
-ipcMain.handle('course:export', async (_event, targets) => {
-  try { return { ok:true, wrapper:await exportWrapper(targets) }; }
+ipcMain.handle('course:export', async (_event, targets, parentOverride) => {
+  try { return { ok:true, wrapper:await exportWrapper(targets, parentOverride) }; }
   catch (error) { await logExport(`Export request failed: ${error?.stack || error}`); return { ok:false, error:error?.message || String(error) }; }
 });
 ipcMain.handle('course:open-folder', async (_event, dir) => {

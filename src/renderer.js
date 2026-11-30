@@ -72,6 +72,22 @@ window.slCourse.status().then(async ({meta,oobe}) => {
 });
 window.slCourse.onDroppedImport(meta => { setBusy(false); render(meta); showStatus('Course imported. Set its display name, then launch it.', true); });
 window.slCourse.onDroppedError(message => { setBusy(false); showStatus(message || 'Could not import this build.'); });
+window.slCourse.onInstallerExport(async ({ sourcePath, parentPath }) => {
+  try {
+    setBusy(true, 'Importing the build selected in setup…');
+    const meta = await window.slCourse.importPath(sourcePath);
+    render(meta);
+    setBusy(true, 'Building the Windows wrapper…');
+    const response = await window.slCourse.exportWrapper(['windows'], parentPath);
+    if (!response?.ok) throw new Error(response?.error || 'The wrapper export did not complete.');
+    if (response.wrapper) {
+      showStatus(`Wrapper created at ${response.wrapper.path}`, true);
+      await window.slCourse.openFolder(response.wrapper.path);
+    }
+  } catch (error) {
+    showStatus(error.message || 'Could not build the wrapper from setup.');
+  } finally { setBusy(false); }
+});
 window.slCourse.onExportProgress(message => { $('busy-text').textContent = message; $('busy-detail').textContent = 'The selected runtime is cached locally after its first download.'; });
 const updaterCard = $('updater-card');
 const updaterTitle = $('updater-title');
