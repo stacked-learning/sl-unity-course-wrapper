@@ -52,6 +52,10 @@
     "nsis": {
       "oneClick": false,
       "perMachine": false,
+      "createStartMenuShortcut": true,
+      "menuCategory": "Stacked Learning",
+      "shortcutName": "SL Course Wrapper Maker",
+      "uninstallDisplayName": "SL Course Wrapper Maker",
       "allowToChangeInstallationDirectory": false,
       "include": "build/installer.nsh"
     },
