@@ -421,7 +421,7 @@ async function addCourseTreeToZip(zip, sourceRoot, archiveRoot, progress, label 
 }
 
 async function injectCourseIntoArchive(shellArchive, outputArchive, courseRoot, metadata, options) {
-  const { expectedEntry, resourceRoot, label } = options;
+  const { expectedEntry, resourceRoot, label, macAppName } = options;
   const yauzl = require('yauzl');
   const yazl = require('yazl');
   const summary = await new Promise((resolve, reject) => {
@@ -464,12 +464,16 @@ async function injectCourseIntoArchive(shellArchive, outputArchive, courseRoot, 
         sourceZip = opened;
         sourceZip.once('error', fail);
         sourceZip.on('entry', entry => {
-          const name = entry.fileName.replace(/\\/g, '/');
+          const originalName = entry.fileName.replace(/\\/g, '/');
+          const oldAppPrefix = 'SL Course Wrapper.app';
+          const name = macAppName && (originalName === oldAppPrefix || originalName.startsWith(`${oldAppPrefix}/`))
+            ? `${macAppName}.app${originalName.slice(oldAppPrefix.length)}`
+            : originalName;
           const mode = (entry.externalFileAttributes >>> 16) & 0xffff;
           const type = mode & 0o170000;
           const isDirectory = name.endsWith('/') || type === 0o040000;
           const entryMode = mode || (isDirectory ? 0o40755 : 0o100644);
-          if (name === expectedEntry) appInfoFound = true;
+          if (originalName === expectedEntry) appInfoFound = true;
           count++;
           if (isDirectory) {
             try { zip.addEmptyDirectory(name, { mtime:zipDate(entry), mode:entryMode }); sourceZip.readEntry(); }
@@ -478,6 +482,33 @@ async function injectCourseIntoArchive(shellArchive, outputArchive, courseRoot, 
           }
           sourceZip.openReadStream(entry, (streamError, input) => {
             if (streamError) return fail(streamError);
+            if (macAppName && originalName === expectedEntry) {
+              const chunks = [];
+              input.on('data', chunk => chunks.push(chunk));
+              input.once('error', fail);
+              input.once('end', () => {
+                try {
+                  const plist = Buffer.concat(chunks).toString('utf8');
+                  if (!plist.includes('<plist')) throw new Error('The macOS app Info.plist is not XML.');
+                  const escaped = macAppName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                  let updated = plist;
+                  for (const key of ['CFBundleName', 'CFBundleDisplayName']) {
+                    const expression = new RegExp(`(<key>${key}</key>\\s*<string>)[\\s\\S]*?(</string>)`);
+                    if (expression.test(updated)) {
+                      updated = updated.replace(expression, (_match, prefix, suffix) => `${prefix}${escaped}${suffix}`);
+                    } else if (key === 'CFBundleDisplayName') {
+                      const bundleNameExpression = /(<key>CFBundleName<\/key>\s*<string>[^<]*<\/string>)/;
+                      if (bundleNameExpression.test(updated)) updated = updated.replace(bundleNameExpression, (_match, bundleName) => `${bundleName}\n\t<key>CFBundleDisplayName</key>\n\t<string>${escaped}</string>`);
+                    }
+                  }
+                  const buffer = Buffer.from(updated, 'utf8');
+                  progress.bytes += buffer.length;
+                  zip.addBuffer(buffer, name, { mtime:zipDate(entry), mode:entryMode, compressionLevel:1 });
+                  sourceZip.readEntry();
+                } catch (cause) { fail(cause); }
+              });
+              return;
+            }
             const meter = new Transform({ transform(chunk, _encoding, next) {
               progress.bytes += chunk.length;
               const percent = progress.total ? Math.floor(progress.bytes * 100 / progress.total) : 100;
@@ -602,13 +633,30 @@ async function exportWrapper(targets, parentOverride) {
           await packSelfExtractingExe(windowsLauncher, payload, path.join(targetDir, `${folderName}.exe`));
         } finally { await fsp.rm(payload, { force:true }).catch(() => {}); }
       } else if (process.platform === 'win32') {
-        await injectCourseIntoArchive(runtime, path.join(targetDir, 'SL Course Wrapper.app.zip'), APP_DIR, wrapperMeta, {
+        await injectCourseIntoArchive(runtime, path.join(targetDir, `${folderName}.app.zip`), APP_DIR, wrapperMeta, {
           expectedEntry:'SL Course Wrapper.app/Contents/Info.plist',
-          resourceRoot:'SL Course Wrapper.app/Contents/Resources', label:'Mac app'
+          resourceRoot:`${folderName}.app/Contents/Resources`, label:'Mac app', macAppName:folderName
         });
       } else {
         await extractRuntime(runtime, targetDir, 'macOS');
-        const resourcesDir = path.join(targetDir, 'SL Course Wrapper.app', 'Contents', 'Resources');
+        const genericApp = path.join(targetDir, 'SL Course Wrapper.app');
+        const namedApp = path.join(targetDir, `${folderName}.app`);
+        await fsp.rename(genericApp, namedApp);
+        const plistPath = path.join(namedApp, 'Contents', 'Info.plist');
+        const plist = (await fsp.readFile(plistPath, 'utf8'));
+        if (!plist.includes('<plist')) throw new Error('The macOS app Info.plist is not XML.');
+        const escaped = folderName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        let updatedPlist = plist;
+        for (const key of ['CFBundleName', 'CFBundleDisplayName']) {
+          const expression = new RegExp(`(<key>${key}</key>\\s*<string>)[\\s\\S]*?(</string>)`);
+          if (expression.test(updatedPlist)) updatedPlist = updatedPlist.replace(expression, (_match, prefix, suffix) => `${prefix}${escaped}${suffix}`);
+          else if (key === 'CFBundleDisplayName') {
+            const bundleNameExpression = /(<key>CFBundleName<\/key>\s*<string>[^<]*<\/string>)/;
+            if (bundleNameExpression.test(updatedPlist)) updatedPlist = updatedPlist.replace(bundleNameExpression, (_match, bundleName) => `${bundleName}\n\t<key>CFBundleDisplayName</key>\n\t<string>${escaped}</string>`);
+          }
+        }
+        await fsp.writeFile(plistPath, updatedPlist, 'utf8');
+        const resourcesDir = path.join(namedApp, 'Contents', 'Resources');
         sendExportProgress('Embedding WebGL build inside the Mac app…');
         await copyTree(APP_DIR, path.join(resourcesDir, 'course'));
         await fsp.writeFile(path.join(resourcesDir, 'course.json'), JSON.stringify(wrapperMeta, null, 2), 'utf8');
@@ -616,8 +664,8 @@ async function exportWrapper(targets, parentOverride) {
       const expectedShell = target === 'windows'
         ? path.join(targetDir, `${folderName}.exe`)
         : process.platform === 'win32'
-          ? path.join(targetDir, 'SL Course Wrapper.app.zip')
-          : path.join(targetDir, 'SL Course Wrapper.app', 'Contents', 'Info.plist');
+          ? path.join(targetDir, `${folderName}.app.zip`)
+          : path.join(targetDir, `${folderName}.app`, 'Contents', 'Info.plist');
       if (!fs.existsSync(expectedShell)) throw new Error(`The ${target === 'windows' ? 'Windows' : 'macOS'} runtime archive did not contain the expected app files.`);
     }
     stage = 'finishing the wrapper';
@@ -625,8 +673,8 @@ async function exportWrapper(targets, parentOverride) {
     const directions = selected.map(target => target === 'windows'
       ? `Windows: run ${folderName}.exe. It extracts the embedded app and course into your temporary files and launches the course.`
       : process.platform === 'win32'
-        ? 'macOS: extract SL Course Wrapper.app.zip into the macOS folder, then open SL Course Wrapper.app. The course is embedded in the app.'
-        : 'macOS: open the macOS folder and run SL Course Wrapper.app. The course is embedded in the app.');
+        ? `macOS: extract ${folderName}.app.zip into the macOS folder, then open ${folderName}.app. The course is embedded in the app.`
+        : `macOS: open the macOS folder and run ${folderName}.app. The course is embedded in the app.`);
     const readme = [courseMeta.name, '', 'Launch the app in the folder for your operating system:', ...directions, '', selected.includes('windows') ? 'Both platform apps contain the WebGL course. The Windows executable reuses its extracted temporary copy on later launches.' : 'The WebGL course is embedded inside the macOS app bundle.', 'Pass --oobe to the app to replace the build.'];
     if (selected.includes('macos')) await fsp.writeFile(path.join(destination, 'READ-ME-FIRST.txt'), readme.join('\n'), 'utf8');
     await logExport(`Export completed: ${destination}`);
